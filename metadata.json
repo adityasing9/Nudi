@@ -1,0 +1,1 @@
+{"name":"Nudi — Live Travel Interpreter","description":"Real-time two-way travel interpreter with live Kannada-to-English speech translation, natural audio playback, and side-by-side captions.","requestFramePermissions":["microphone"],"majorCapabilities":["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]}
