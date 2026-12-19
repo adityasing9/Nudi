@@ -4,6 +4,7 @@ dist/
 dev-dist/
 coverage/
 .antigravity/
+.vercel/
 .DS_Store
 *.log
 .env*

@@ -430,7 +430,7 @@ export function useLiveTranslator() {
       }
 
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws/live-translate`);
+      const ws = new WebSocket(`${protocol}//${window.location.host}/api/live-translate`);
       wsRef.current = ws;
 
       ws.onopen = () => {
