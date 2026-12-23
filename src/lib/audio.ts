@@ -116,6 +116,11 @@ export class PcmAudioPlayer {
     const samples = base64PcmToFloat32(base64Pcm);
     if (samples.length === 0) return;
 
+    // Avoid unbounded queuing if the AudioContext is suspended (e.g. backgrounded tab)
+    if (ctx.state !== "running" && this.activeSources.size >= 4) {
+      return;
+    }
+
     if (onLevel) {
       onLevel(this.muted ? 0 : computeRms(samples));
     }
@@ -129,7 +134,7 @@ export class PcmAudioPlayer {
     source.connect(this.gainNode);
 
     const now = ctx.currentTime;
-    if (this.nextStartTime < now + 0.02) {
+    if (this.nextStartTime < now + 0.02 || this.nextStartTime > now + 30) {
       this.nextStartTime = now + 0.04;
     }
 

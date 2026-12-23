@@ -15,6 +15,32 @@ const PREFS_KEY = "nudi_interpreter_prefs_v1";
 // so commit the active utterance to history after a natural pause in text chunks.
 // The stage keeps showing the latest text until a new utterance starts.
 const PAUSE_COMMIT_MS = 2600;
+const MAX_RECONNECT_ATTEMPTS = 8;
+const ROTATE_HANDSHAKE_TIMEOUT_MS = 15_000;
+
+interface ServerWsMessage {
+  type: string;
+  status?: string;
+  text?: string;
+  languageCode?: string;
+  data?: string;
+  message?: string;
+  reason?: string;
+  code?: number;
+}
+
+function isFatalServerError(message: string): boolean {
+  return (
+    /api key is not configured/i.test(message) ||
+    /unsupported language code/i.test(message) ||
+    /missing target language code/i.test(message)
+  );
+}
+
+function getWsUrl(): string {
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${window.location.host}/api/live-translate`;
+}
 
 interface SavedPrefs {
   sourceLang: string;
@@ -90,6 +116,7 @@ export function useLiveTranslator() {
   );
 
   const [status, setStatus] = useState<ConnectionStatus>("idle");
+  const [sessionActive, setSessionActive] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [sessionSeconds, setSessionSeconds] = useState<number>(0);
 
@@ -115,6 +142,13 @@ export function useLiveTranslator() {
 
   // Refs for callbacks to avoid stale closures
   const wsRef = useRef<WebSocket | null>(null);
+  const rotatingWsRef = useRef<WebSocket | null>(null);
+  const rotateTimeoutRef = useRef<number | null>(null);
+  const rotateRetryTimerRef = useRef<number | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptsRef = useRef<number>(0);
+  const wantListeningRef = useRef<boolean>(false);
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const statusRef = useRef<ConnectionStatus>("idle");
   const sourceLangRef = useRef<string>(sourceLang);
   const targetLangRef = useRef<string>(targetLang);
@@ -183,7 +217,7 @@ export function useLiveTranslator() {
   }, [turns]);
 
   useEffect(() => {
-    if (status !== "connected") {
+    if (!sessionActive) {
       setSessionSeconds(0);
       setMicSilentWarning(false);
       return;
@@ -192,10 +226,77 @@ export function useLiveTranslator() {
     const interval = window.setInterval(() => {
       setSessionSeconds((s) => s + 1);
       const silentForMs = Date.now() - lastNonSilentAtRef.current;
-      setMicSilentWarning(silentForMs > 8000);
+      setMicSilentWarning(statusRef.current === "connected" && silentForMs > 8000);
     }, 1000);
     return () => window.clearInterval(interval);
-  }, [status]);
+  }, [sessionActive]);
+
+  const releaseWakeLock = useCallback(() => {
+    const lock = wakeLockRef.current;
+    wakeLockRef.current = null;
+    if (lock) {
+      void lock.release().catch(() => {
+        // Ignore release errors
+      });
+    }
+  }, []);
+
+  const requestWakeLock = useCallback(async () => {
+    if (typeof navigator === "undefined" || !("wakeLock" in navigator)) return;
+    if (document.visibilityState !== "visible" || !wantListeningRef.current) return;
+    if (wakeLockRef.current) return;
+    try {
+      const sentinel = await (
+        navigator as Navigator & {
+          wakeLock: {
+            request: (type: "screen") => Promise<{
+              release: () => Promise<void>;
+              addEventListener: (event: "release", cb: () => void) => void;
+            }>;
+          };
+        }
+      ).wakeLock.request("screen");
+      if (!wantListeningRef.current) {
+        void sentinel.release().catch(() => {});
+        return;
+      }
+      wakeLockRef.current = sentinel;
+      sentinel.addEventListener("release", () => {
+        if (wakeLockRef.current === sentinel) {
+          wakeLockRef.current = null;
+        }
+      });
+    } catch {
+      // Non-fatal: wake lock may be unsupported or denied in low-power mode
+    }
+  }, []);
+
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }, []);
+
+  const cancelPendingRotation = useCallback(() => {
+    if (rotateTimeoutRef.current !== null) {
+      window.clearTimeout(rotateTimeoutRef.current);
+      rotateTimeoutRef.current = null;
+    }
+    if (rotateRetryTimerRef.current !== null) {
+      window.clearTimeout(rotateRetryTimerRef.current);
+      rotateRetryTimerRef.current = null;
+    }
+    const standby = rotatingWsRef.current;
+    rotatingWsRef.current = null;
+    if (standby) {
+      try {
+        standby.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }, []);
 
   const clearPauseTimer = useCallback(() => {
     if (pauseCommitTimerRef.current !== null) {
@@ -271,7 +372,12 @@ export function useLiveTranslator() {
 
   const stop = useCallback(() => {
     manualStopRef.current = true;
+    wantListeningRef.current = false;
     connectAttemptRef.current += 1;
+    reconnectAttemptsRef.current = 0;
+    clearReconnectTimer();
+    cancelPendingRotation();
+    releaseWakeLock();
     if (outputDecayTimerRef.current) {
       window.clearTimeout(outputDecayTimerRef.current);
       outputDecayTimerRef.current = null;
@@ -293,9 +399,16 @@ export function useLiveTranslator() {
         // Ignore close errors
       }
     }
+    setSessionActive(false);
     setStatus("idle");
     setErrorMessage(null);
-  }, [commitLiveTurn, stopMicCapture]);
+  }, [
+    cancelPendingRotation,
+    clearReconnectTimer,
+    commitLiveTurn,
+    releaseWakeLock,
+    stopMicCapture,
+  ]);
 
   const startMicCapture = useCallback(async () => {
     if (micStreamRef.current && inputAudioCtxRef.current && processorRef.current) {
@@ -369,16 +482,370 @@ export function useLiveTranslator() {
     }
   }, [stopMicCapture]);
 
+  const connectAndStartRef = useRef<
+    (
+      overrideTarget?: string,
+      overrideVoice?: string,
+      overrideSource?: string,
+      isReconnect?: boolean
+    ) => Promise<void>
+  >(async () => {});
+
+  const scheduleReconnect = useCallback(
+    (reason?: string) => {
+      if (!wantListeningRef.current || manualStopRef.current) return;
+      clearReconnectTimer();
+      cancelPendingRotation();
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setStatus("connecting");
+        setErrorMessage("Connection lost. Waiting to reconnect when back online...");
+        return;
+      }
+
+      if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) {
+        wantListeningRef.current = false;
+        releaseWakeLock();
+        stopMicCapture();
+        setSessionActive(false);
+        setErrorMessage(
+          reason || "Live translation disconnected. Please tap Start Listening to resume."
+        );
+        setStatus("error");
+        return;
+      }
+
+      const attempt = reconnectAttemptsRef.current;
+      reconnectAttemptsRef.current += 1;
+      const delayMs = Math.min(8000, 500 * Math.pow(2, attempt));
+      setStatus("connecting");
+      reconnectTimerRef.current = window.setTimeout(() => {
+        reconnectTimerRef.current = null;
+        if (!wantListeningRef.current || manualStopRef.current) return;
+        void connectAndStartRef.current(undefined, undefined, undefined, true);
+      }, delayMs);
+    },
+    [cancelPendingRotation, clearReconnectTimer, releaseWakeLock, stopMicCapture]
+  );
+
+  const handleServerMessageRef = useRef<(msg: ServerWsMessage) => void>(() => {});
+  const bindPrimarySocketHandlers = useCallback(
+    (ws: WebSocket) => {
+      ws.onmessage = (event) => {
+        if (wsRef.current !== ws) return;
+        let msg: ServerWsMessage;
+        try {
+          msg = JSON.parse(event.data as string) as ServerWsMessage;
+        } catch {
+          return;
+        }
+        handleServerMessageRef.current(msg);
+      };
+
+      ws.onerror = () => {
+        if (wsRef.current !== ws) return;
+        // Let onclose handle retry so we do not double-trigger reconnect
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          try {
+            ws.close();
+          } catch {
+            // Ignore close errors
+          }
+        }
+      };
+
+      ws.onclose = () => {
+        if (wsRef.current !== ws) return;
+        wsRef.current = null;
+        if (!manualStopRef.current && statusRef.current !== "error") {
+          commitLiveTurn();
+          if (wantListeningRef.current) {
+            scheduleReconnect();
+          } else {
+            stopMicCapture();
+            setSessionActive(false);
+            setStatus("idle");
+          }
+        }
+      };
+    },
+    [commitLiveTurn, scheduleReconnect, stopMicCapture]
+  );
+
+  // Make-before-break WebSocket rotation: opens and connects a fresh socket
+  // before closing the old one so long sessions cross Vercel's 300s limit and
+  // Gemini GoAway signals without dropping microphone audio.
+  const rotateSocket = useCallback(() => {
+    if (!wantListeningRef.current || manualStopRef.current) return;
+    if (rotatingWsRef.current) return;
+
+    const source = sourceLangRef.current;
+    const target = targetLangRef.current;
+    const voice = voiceNameRef.current;
+
+    const standby = new WebSocket(getWsUrl());
+    rotatingWsRef.current = standby;
+
+    let settled = false;
+    const cleanupStandby = (retry: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (rotateTimeoutRef.current !== null) {
+        window.clearTimeout(rotateTimeoutRef.current);
+        rotateTimeoutRef.current = null;
+      }
+      if (rotatingWsRef.current === standby) {
+        rotatingWsRef.current = null;
+      }
+      try {
+        standby.close();
+      } catch {
+        // Ignore close errors
+      }
+      if (
+        retry &&
+        wantListeningRef.current &&
+        !manualStopRef.current &&
+        wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN
+      ) {
+        if (rotateRetryTimerRef.current !== null) {
+          window.clearTimeout(rotateRetryTimerRef.current);
+        }
+        rotateRetryTimerRef.current = window.setTimeout(() => {
+          rotateRetryTimerRef.current = null;
+          rotateSocket();
+        }, 3000);
+      }
+    };
+
+    rotateTimeoutRef.current = window.setTimeout(() => {
+      cleanupStandby(true);
+    }, ROTATE_HANDSHAKE_TIMEOUT_MS);
+
+    standby.onopen = () => {
+      if (rotatingWsRef.current !== standby || !wantListeningRef.current) {
+        cleanupStandby(false);
+        return;
+      }
+      standby.send(
+        JSON.stringify({
+          type: "start",
+          sourceLanguageCode: source,
+          targetLanguageCode: target,
+          voiceName: voice,
+        })
+      );
+    };
+
+    standby.onmessage = (event) => {
+      if (rotatingWsRef.current !== standby || !wantListeningRef.current) {
+        cleanupStandby(false);
+        return;
+      }
+      let msg: ServerWsMessage;
+      try {
+        msg = JSON.parse(event.data as string) as ServerWsMessage;
+      } catch {
+        return;
+      }
+
+      if (msg.type === "status" && msg.status === "connected") {
+        settled = true;
+        if (rotateTimeoutRef.current !== null) {
+          window.clearTimeout(rotateTimeoutRef.current);
+          rotateTimeoutRef.current = null;
+        }
+        if (rotateRetryTimerRef.current !== null) {
+          window.clearTimeout(rotateRetryTimerRef.current);
+          rotateRetryTimerRef.current = null;
+        }
+        rotatingWsRef.current = null;
+
+        const oldWs = wsRef.current;
+        wsRef.current = standby;
+        reconnectAttemptsRef.current = 0;
+        bindPrimarySocketHandlers(standby);
+        setStatus("connected");
+        setErrorMessage(null);
+
+        if (oldWs && oldWs !== standby) {
+          try {
+            if (oldWs.readyState === WebSocket.OPEN) {
+              oldWs.send(JSON.stringify({ type: "stop" }));
+            }
+            oldWs.close();
+          } catch {
+            // Ignore close errors
+          }
+        }
+      } else if (msg.type === "error") {
+        cleanupStandby(!isFatalServerError(msg.message || ""));
+      }
+    };
+
+    standby.onerror = () => {
+      cleanupStandby(true);
+    };
+
+    standby.onclose = () => {
+      cleanupStandby(true);
+    };
+  }, [bindPrimarySocketHandlers]);
+
+  handleServerMessageRef.current = (msg: ServerWsMessage) => {
+    if (msg.type === "rotate") {
+      rotateSocket();
+    } else if (msg.type === "status") {
+      if (msg.status === "connecting") {
+        setStatus("connecting");
+      } else if (msg.status === "connected") {
+        reconnectAttemptsRef.current = 0;
+        setSessionActive(true);
+        setStatus("connected");
+        setErrorMessage(null);
+      } else if (msg.status === "stopped" || msg.status === "closed") {
+        if (!manualStopRef.current && msg.status === "closed") {
+          commitLiveTurn();
+          if (wantListeningRef.current) {
+            const oldWs = wsRef.current;
+            wsRef.current = null;
+            if (oldWs) {
+              try {
+                oldWs.close();
+              } catch {
+                // Ignore close errors
+              }
+            }
+            scheduleReconnect(
+              msg.reason ||
+                (msg.code && msg.code !== 1000 && msg.code !== 1001
+                  ? `Live translation disconnected (code ${msg.code}).`
+                  : undefined)
+            );
+          } else {
+            stopMicCapture();
+            setSessionActive(false);
+            if (msg.code && msg.code !== 1000 && msg.code !== 1001) {
+              setErrorMessage(
+                msg.reason || `Live translation disconnected (code ${msg.code}).`
+              );
+              setStatus("error");
+            } else {
+              setStatus("idle");
+            }
+          }
+        }
+      }
+    } else if (msg.type === "interimInputTranscript" && msg.text) {
+      if (msg.languageCode) {
+        setDetectedInputLang(msg.languageCode);
+      }
+      setInterimSourceText(msg.text);
+    } else if (msg.type === "inputTranscript" && msg.text) {
+      setInterimSourceText("");
+      if (msg.languageCode) {
+        setDetectedInputLang(msg.languageCode);
+      }
+      if (sourceNeedsResetRef.current) {
+        sourceNeedsResetRef.current = false;
+        activeSourceBufRef.current = "";
+        setShowingPreviousTurn(false);
+        // If target hasn't started streaming for this new turn yet, clear the old translation
+        if (targetNeedsResetRef.current) {
+          setLiveTargetText("");
+        }
+      }
+      activeSourceBufRef.current = appendTranscriptDelta(
+        activeSourceBufRef.current,
+        msg.text
+      );
+      setLiveSourceText(activeSourceBufRef.current);
+      schedulePauseCommit();
+    } else if (msg.type === "outputTranscript" && msg.text) {
+      if (targetNeedsResetRef.current) {
+        targetNeedsResetRef.current = false;
+        activeTargetBufRef.current = "";
+        setShowingPreviousTurn(false);
+      }
+      activeTargetBufRef.current = appendTranscriptDelta(
+        activeTargetBufRef.current,
+        msg.text
+      );
+      setLiveTargetText(activeTargetBufRef.current);
+      schedulePauseCommit();
+    } else if (msg.type === "audio" && msg.data) {
+      if (audioPlaybackRef.current) {
+        playerRef.current?.enqueue(msg.data, (level) => {
+          const now = performance.now();
+          if (now - lastOutputMeterUpdateRef.current > 80) {
+            lastOutputMeterUpdateRef.current = now;
+            setOutputLevel(level);
+          }
+          if (outputDecayTimerRef.current) {
+            window.clearTimeout(outputDecayTimerRef.current);
+          }
+          outputDecayTimerRef.current = window.setTimeout(() => {
+            setOutputLevel(0);
+          }, 300);
+        });
+      }
+    } else if (msg.type === "interrupted") {
+      if (outputDecayTimerRef.current) {
+        window.clearTimeout(outputDecayTimerRef.current);
+        outputDecayTimerRef.current = null;
+      }
+      playerRef.current?.interrupt();
+      setOutputLevel(0);
+    } else if (msg.type === "turnComplete") {
+      commitLiveTurn();
+    } else if (msg.type === "error") {
+      const message = msg.message || "Live translation encountered an error.";
+      if (isFatalServerError(message) || !wantListeningRef.current) {
+        wantListeningRef.current = false;
+        clearReconnectTimer();
+        cancelPendingRotation();
+        releaseWakeLock();
+        stopMicCapture();
+        setSessionActive(false);
+        setErrorMessage(message);
+        setStatus("error");
+      } else {
+        const oldWs = wsRef.current;
+        wsRef.current = null;
+        if (oldWs) {
+          try {
+            oldWs.close();
+          } catch {
+            // Ignore close errors
+          }
+        }
+        scheduleReconnect(message);
+      }
+    }
+  };
+
   const connectAndStart = useCallback(
-    async (overrideTarget?: string, overrideVoice?: string, overrideSource?: string) => {
+    async (
+      overrideTarget?: string,
+      overrideVoice?: string,
+      overrideSource?: string,
+      isReconnect = false
+    ) => {
       const source = overrideSource ?? sourceLangRef.current;
       const target = overrideTarget ?? targetLangRef.current;
       const voice = overrideVoice ?? voiceNameRef.current;
 
       const myAttempt = (connectAttemptRef.current += 1);
       manualStopRef.current = false;
-      setErrorMessage(null);
-      setDetectedInputLang(null);
+      wantListeningRef.current = true;
+      clearReconnectTimer();
+      cancelPendingRotation();
+      if (!isReconnect) {
+        reconnectAttemptsRef.current = 0;
+        setErrorMessage(null);
+        setDetectedInputLang(null);
+      }
 
       try {
         if (!playerRef.current) {
@@ -397,6 +864,9 @@ export function useLiveTranslator() {
         if (connectAttemptRef.current !== myAttempt || manualStopRef.current) {
           return;
         }
+        wantListeningRef.current = false;
+        releaseWakeLock();
+        setSessionActive(false);
         const msg =
           err instanceof Error && err.name === "NotAllowedError"
             ? "Microphone access was denied. Please allow microphone permissions and try again."
@@ -412,6 +882,8 @@ export function useLiveTranslator() {
         stopMicCapture();
         return;
       }
+
+      void requestWakeLock();
 
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         commitLiveTurn();
@@ -429,9 +901,9 @@ export function useLiveTranslator() {
         return;
       }
 
-      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${protocol}//${window.location.host}/api/live-translate`);
+      const ws = new WebSocket(getWsUrl());
       wsRef.current = ws;
+      bindPrimarySocketHandlers(ws);
 
       ws.onopen = () => {
         if (wsRef.current !== ws) return;
@@ -444,133 +916,57 @@ export function useLiveTranslator() {
           })
         );
       };
-
-      ws.onmessage = (event) => {
-        if (wsRef.current !== ws) return;
-        let msg: {
-          type: string;
-          status?: string;
-          text?: string;
-          languageCode?: string;
-          data?: string;
-          message?: string;
-          reason?: string;
-          code?: number;
-        };
-        try {
-          msg = JSON.parse(event.data as string);
-        } catch {
-          return;
-        }
-
-        if (msg.type === "status") {
-          if (msg.status === "connecting") {
-            setStatus("connecting");
-          } else if (msg.status === "connected") {
-            setStatus("connected");
-            setErrorMessage(null);
-          } else if (msg.status === "stopped" || msg.status === "closed") {
-            if (!manualStopRef.current && msg.status === "closed") {
-              commitLiveTurn();
-              stopMicCapture();
-              if (msg.code && msg.code !== 1000 && msg.code !== 1001) {
-                setErrorMessage(
-                  msg.reason || `Live translation disconnected (code ${msg.code}).`
-                );
-                setStatus("error");
-              } else {
-                setStatus("idle");
-              }
-            }
-          }
-        } else if (msg.type === "interimInputTranscript" && msg.text) {
-          if (msg.languageCode) {
-            setDetectedInputLang(msg.languageCode);
-          }
-          setInterimSourceText(msg.text);
-        } else if (msg.type === "inputTranscript" && msg.text) {
-          setInterimSourceText("");
-          if (msg.languageCode) {
-            setDetectedInputLang(msg.languageCode);
-          }
-          if (sourceNeedsResetRef.current) {
-            sourceNeedsResetRef.current = false;
-            activeSourceBufRef.current = "";
-            setShowingPreviousTurn(false);
-            // If target hasn't started streaming for this new turn yet, clear the old translation
-            if (targetNeedsResetRef.current) {
-              setLiveTargetText("");
-            }
-          }
-          activeSourceBufRef.current = appendTranscriptDelta(
-            activeSourceBufRef.current,
-            msg.text
-          );
-          setLiveSourceText(activeSourceBufRef.current);
-          schedulePauseCommit();
-        } else if (msg.type === "outputTranscript" && msg.text) {
-          if (targetNeedsResetRef.current) {
-            targetNeedsResetRef.current = false;
-            activeTargetBufRef.current = "";
-            setShowingPreviousTurn(false);
-          }
-          activeTargetBufRef.current = appendTranscriptDelta(
-            activeTargetBufRef.current,
-            msg.text
-          );
-          setLiveTargetText(activeTargetBufRef.current);
-          schedulePauseCommit();
-        } else if (msg.type === "audio" && msg.data) {
-          if (audioPlaybackRef.current) {
-            playerRef.current?.enqueue(msg.data, (level) => {
-              const now = performance.now();
-              if (now - lastOutputMeterUpdateRef.current > 80) {
-                lastOutputMeterUpdateRef.current = now;
-                setOutputLevel(level);
-              }
-              if (outputDecayTimerRef.current) {
-                window.clearTimeout(outputDecayTimerRef.current);
-              }
-              outputDecayTimerRef.current = window.setTimeout(() => {
-                setOutputLevel(0);
-              }, 300);
-            });
-          }
-        } else if (msg.type === "interrupted") {
-          if (outputDecayTimerRef.current) {
-            window.clearTimeout(outputDecayTimerRef.current);
-            outputDecayTimerRef.current = null;
-          }
-          playerRef.current?.interrupt();
-          setOutputLevel(0);
-        } else if (msg.type === "turnComplete") {
-          commitLiveTurn();
-        } else if (msg.type === "error") {
-          setErrorMessage(msg.message || "Live translation encountered an error.");
-          setStatus("error");
-          stopMicCapture();
-        }
-      };
-
-      ws.onerror = () => {
-        if (wsRef.current !== ws) return;
-        setErrorMessage("Could not connect to the live translation service.");
-        setStatus("error");
-        stopMicCapture();
-      };
-
-      ws.onclose = () => {
-        if (wsRef.current !== ws) return;
-        wsRef.current = null;
-        if (!manualStopRef.current && statusRef.current !== "error") {
-          commitLiveTurn();
-          stopMicCapture();
-          setStatus("idle");
-        }
-      };
     },
-    [commitLiveTurn, schedulePauseCommit, startMicCapture, stopMicCapture]
+    [
+      bindPrimarySocketHandlers,
+      cancelPendingRotation,
+      clearReconnectTimer,
+      commitLiveTurn,
+      releaseWakeLock,
+      requestWakeLock,
+      startMicCapture,
+      stopMicCapture,
+    ]
   );
+
+  connectAndStartRef.current = connectAndStart;
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "visible" || !wantListeningRef.current) return;
+      void requestWakeLock();
+      if (inputAudioCtxRef.current && inputAudioCtxRef.current.state === "suspended") {
+        void inputAudioCtxRef.current.resume().catch(() => {});
+      }
+      try {
+        playerRef.current?.unlock();
+      } catch {
+        // Non-fatal
+      }
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        reconnectAttemptsRef.current = 0;
+        void connectAndStartRef.current(undefined, undefined, undefined, true);
+      }
+    };
+
+    const handleOnline = () => {
+      if (!wantListeningRef.current || manualStopRef.current) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        reconnectAttemptsRef.current = 0;
+        setErrorMessage(null);
+        void connectAndStartRef.current(undefined, undefined, undefined, true);
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("online", handleOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("online", handleOnline);
+    };
+  }, [requestWakeLock]);
 
   const setSourceLang = useCallback(
     (code: string) => {
@@ -692,6 +1088,10 @@ export function useLiveTranslator() {
   useEffect(() => {
     return () => {
       connectAttemptRef.current += 1;
+      wantListeningRef.current = false;
+      clearReconnectTimer();
+      cancelPendingRotation();
+      releaseWakeLock();
       clearPauseTimer();
       if (outputDecayTimerRef.current) {
         window.clearTimeout(outputDecayTimerRef.current);
@@ -708,7 +1108,13 @@ export function useLiveTranslator() {
         }
       }
     };
-  }, [clearPauseTimer, stopMicCapture]);
+  }, [
+    cancelPendingRotation,
+    clearPauseTimer,
+    clearReconnectTimer,
+    releaseWakeLock,
+    stopMicCapture,
+  ]);
 
   const sessionTurns = sessionTurnIds
     .map((id) => turns.find((t) => t.id === id))

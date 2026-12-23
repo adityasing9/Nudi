@@ -249,15 +249,85 @@ export async function translatePhrase(body: unknown): Promise<TranslateOutcome> 
   }
 }
 
-export function attachLiveTranslateSocket(clientWs: WebSocket) {
+export interface LiveTranslateSocketOptions {
+  /** Proactively ask client to rotate before a serverless maxDuration cutoff. */
+  maxSessionMs?: number;
+  /** Interval for RFC 6455 WebSocket ping/pong heartbeat. */
+  heartbeatMs?: number;
+}
+
+const DEFAULT_HEARTBEAT_MS = 25_000;
+
+export function attachLiveTranslateSocket(
+  clientWs: WebSocket,
+  options: LiveTranslateSocketOptions = {}
+) {
   let activeSession: ActiveSession | null = null;
   let activeToken = 0;
   let isClosing = false;
   let sessionReady = false;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let rotateTimer: ReturnType<typeof setTimeout> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let missedPongs = 0;
+
+  const clearFallbackTimer = () => {
+    if (fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+  };
+
+  const cleanupSocketTimers = () => {
+    clearFallbackTimer();
+    if (rotateTimer !== null) {
+      clearTimeout(rotateTimer);
+      rotateTimer = null;
+    }
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
+
+  const heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
+  clientWs.on("pong", () => {
+    missedPongs = 0;
+  });
+  heartbeatTimer = setInterval(() => {
+    if (isClosing || clientWs.readyState !== clientWs.OPEN) {
+      cleanupSocketTimers();
+      return;
+    }
+    if (missedPongs >= 2) {
+      isClosing = true;
+      cleanupSocketTimers();
+      closeActiveSession();
+      clientWs.terminate();
+      return;
+    }
+    missedPongs += 1;
+    try {
+      clientWs.ping();
+    } catch {
+      // Ignore ping failures on closing sockets
+    }
+  }, heartbeatMs);
+
+  if (options.maxSessionMs && options.maxSessionMs > 0) {
+    rotateTimer = setTimeout(() => {
+      if (isClosing || clientWs.readyState !== clientWs.OPEN) return;
+      sendJson(clientWs, {
+        type: "rotate",
+        reason: "Refreshing live connection before timeout.",
+      });
+    }, options.maxSessionMs);
+  }
 
   const closeActiveSession = () => {
     activeToken += 1;
     sessionReady = false;
+    clearFallbackTimer();
     const toClose = activeSession;
     activeSession = null;
     if (toClose) {
@@ -358,6 +428,14 @@ export function attachLiveTranslateSocket(clientWs: WebSocket) {
               return;
             }
 
+            if (message.goAway) {
+              sendJson(clientWs, {
+                type: "rotate",
+                reason: "Refreshing Gemini Live session.",
+              });
+              return;
+            }
+
             const content = message.serverContent;
             if (!content) return;
 
@@ -452,7 +530,8 @@ export function attachLiveTranslateSocket(clientWs: WebSocket) {
       activeSession = session;
 
       // Safety fallback if setupComplete arrived before live.connect returned
-      setTimeout(() => {
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null;
         if (myToken === activeToken && !isClosing && !sessionReady) {
           emitConnected();
         }
@@ -521,11 +600,13 @@ export function attachLiveTranslateSocket(clientWs: WebSocket) {
 
   clientWs.on("close", () => {
     isClosing = true;
+    cleanupSocketTimers();
     closeActiveSession();
   });
 
   clientWs.on("error", () => {
     isClosing = true;
+    cleanupSocketTimers();
     closeActiveSession();
   });
 }
